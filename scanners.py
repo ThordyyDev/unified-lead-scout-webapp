@@ -29,11 +29,15 @@ from database import (
     filter_unseen_leads,
     get_api_usage_today,
     get_latest_fb_posted_at,
+    get_lead_by_id,
+    get_reply_notifications,
+    get_watched_leads,
     is_buy_sell_keyword,
     is_valid_lead_url,
     parse_search_query,
     record_api_usage,
     save_lead,
+    save_reply_notification,
     smart_query_matches,
     utc_now_sql,
 )
@@ -229,6 +233,8 @@ def get_settings(config):
     ).strip()
     business_name = str(s.get("business_name") or config.get("business_name") or "").strip()
     business_contact = str(s.get("business_contact") or config.get("business_contact") or "").strip()
+    raw_my_handles = s.get("my_handles") if "my_handles" in s else config.get("my_handles")
+    my_handles = [re.sub(r"^(@|/?u/)", "", h.lower()).strip() for h in _as_list(raw_my_handles) if h.strip()]
     fb_max_posts_per_group = max(
         5,
         _safe_int(
@@ -269,6 +275,7 @@ def get_settings(config):
         "telegram_chat_id": telegram_chat_id,
         "business_name": business_name,
         "business_contact": business_contact,
+        "my_handles": my_handles,
         "fb_max_posts_per_group": fb_max_posts_per_group,
         "fb_comments_per_post": fb_comments_per_post,
         "custom_queries": custom_queries,
@@ -2606,6 +2613,237 @@ def mine_facebook_post_comments(lead_row, config, max_comments=35):
         "saved": saved,
         "seekers_saved": seekers_saved,
         "cached": was_cached,
+    }
+
+
+def _norm_handle(name):
+    return re.sub(r"^(@|/?u/)", "", str(name or "").strip().lower()).strip()
+
+
+def _matches_any_handle(author, handles):
+    a = _norm_handle(author)
+    if not a or not handles:
+        return False
+    return any(a == h or (len(h) >= 4 and h in a) for h in handles if h)
+
+
+def check_watched_replies(config, lead_id=None):
+    """
+    Checks watched/contacted threads for new replies to your comments or follow-up replies
+    from the lead author:
+    - Reddit threads: $0 free via RedditClient JSON comment tree traversal.
+    - Facebook threads: uses cached Apify comment runs first, then `apify/facebook-comments-scraper`
+      with `includeNestedComments: True` (respecting `max_apify_runs_per_day`).
+    Saves new replies to `reply_notifications` and fires Telegram/Discord alerts if configured.
+    """
+    settings = get_settings(config)
+    my_handles = settings.get("my_handles") or []
+
+    if lead_id is not None:
+        single = get_lead_by_id(lead_id)
+        targets = [single] if single else []
+    else:
+        targets = get_watched_leads(limit=20)
+
+    if not targets:
+        cur_notifs = get_reply_notifications(limit=40)
+        return {
+            "success": True,
+            "checked_threads": 0,
+            "new_replies": 0,
+            "errors": [],
+            **cur_notifs,
+        }
+
+    reddit_client = RedditClient(settings)
+    fb_token = settings.get("apify_token") or ""
+    cache_s = settings.get("apify_cache_seconds", 600)
+    checked_threads = 0
+    new_replies = 0
+    errors = []
+    fresh_alert_leads = []
+
+    reddit_seen_paths = set()
+    fb_by_thread = {}
+
+    for ld in targets:
+        plat = (ld.get("platform") or infer_platform(ld.get("source"))).lower()
+        t_url = str(ld.get("parent_url") or ld.get("url") or "").strip()
+        if not t_url:
+            continue
+
+        if plat == "reddit" and "reddit.com" in t_url:
+            parsed = urllib.parse.urlparse(t_url)
+            parts = [p for p in parsed.path.split("/") if p]
+            # Normalize to /r/<sub>/comments/<post_id>
+            if "comments" in parts:
+                c_idx = parts.index("comments")
+                base_parts = parts[: c_idx + 2] if len(parts) > c_idx + 1 else parts
+                r_path = "/" + "/".join(base_parts)
+            else:
+                r_path = parsed.path
+            if r_path in reddit_seen_paths:
+                continue
+            reddit_seen_paths.add(r_path)
+            checked_threads += 1
+            try:
+                data = reddit_client.get(r_path, {"limit": 100})
+                batches = data if isinstance(data, list) else [data]
+                lead_author_norm = _norm_handle(ld.get("author") or "")
+                lead_ext_id = str(ld.get("external_id") or "")
+
+                def _walk_reddit_tree(children, parent_author=""):
+                    nonlocal new_replies
+                    for ch in children or []:
+                        if not isinstance(ch, dict) or ch.get("kind") != "t1":
+                            continue
+                        d = ch.get("data") or {}
+                        cid = str(d.get("id") or "").strip()
+                        c_author = str(d.get("author") or "").strip()
+                        c_body = html_lib.unescape(str(d.get("body") or "")).strip()
+                        c_perma = str(d.get("permalink") or "").strip()
+                        c_url = f"https://www.reddit.com{c_perma}" if c_perma.startswith("/") else t_url
+                        c_author_norm = _norm_handle(c_author)
+                        is_mine = _matches_any_handle(c_author, my_handles)
+                        is_reply_to_me = bool(parent_author and _matches_any_handle(parent_author, my_handles))
+                        is_lead_followup = bool(
+                            lead_author_norm
+                            and c_author_norm == lead_author_norm
+                            and f"reddit_comment_{cid}" != lead_ext_id
+                            and c_body != str(ld.get("content") or "").strip()
+                        )
+                        if cid and c_body and c_author != "[deleted]" and not is_mine and (is_reply_to_me or is_lead_followup):
+                            inserted = save_reply_notification(
+                                lead_id=ld["id"],
+                                platform="reddit",
+                                thread_url=t_url,
+                                reply_external_id=f"reply_reddit_{cid}",
+                                replier_author=f"u/{c_author}" if not c_author.startswith("u/") else c_author,
+                                reply_text=c_body,
+                                reply_url=c_url,
+                            )
+                            if inserted:
+                                new_replies += 1
+                                fresh_alert_leads.append({
+                                    "title": f"New Reply from u/{c_author}",
+                                    "content": c_body,
+                                    "source": ld.get("source") or "Reddit",
+                                    "url": c_url,
+                                    "intent": ld.get("intent") or "seeker",
+                                })
+                        replies_obj = d.get("replies")
+                        if isinstance(replies_obj, dict):
+                            sub_children = ((replies_obj.get("data") or {}).get("children")) or []
+                            _walk_reddit_tree(sub_children, parent_author=c_author)
+
+                if len(batches) > 1 and isinstance(batches[1], dict):
+                    top_children = ((batches[1].get("data") or {}).get("children")) or []
+                    _walk_reddit_tree(top_children, parent_author="")
+            except ScanError as e:
+                errors.append(f"Reddit: {e}")
+
+        elif plat == "facebook" and is_valid_lead_url("facebook", t_url):
+            norm_u = _norm_fb_post_url(t_url)
+            fb_by_thread.setdefault(norm_u, {"url": t_url, "leads": []})["leads"].append(ld)
+
+    if fb_by_thread:
+        if not fb_token:
+            errors.append("Facebook reply check requires an Apify token in Settings -> API Keys.")
+        else:
+            recent_items, latest_age = apify_fetch_recent_runs(APIFY_ACTORS["facebook_comments"], fb_token, max_runs=3)
+            for norm_u, bundle in fb_by_thread.items():
+                checked_threads += 1
+                raw_comments = None
+                if recent_items and latest_age <= cache_s:
+                    matched_c = [
+                        c for c in recent_items
+                        if _norm_fb_post_url(pick(c, "inputUrl", "facebookUrl", "postUrl")) == norm_u
+                    ]
+                    if matched_c:
+                        raw_comments = matched_c
+                if raw_comments is None:
+                    try:
+                        raw_comments = apify_run(
+                            APIFY_ACTORS["facebook_comments"],
+                            {
+                                "startUrls": [{"url": bundle["url"]}],
+                                "resultsLimit": 40,
+                                "includeNestedComments": True,
+                                "viewOption": "RANKED_UNFILTERED",
+                            },
+                            fb_token,
+                            max_wait_s=150,
+                            settings=settings,
+                        )
+                    except ScanError as e:
+                        errors.append(f"Facebook: {e}")
+                        continue
+
+                def _walk_fb_comments(comment_list, parent_author=""):
+                    nonlocal new_replies
+                    for c in comment_list or []:
+                        if not isinstance(c, dict):
+                            continue
+                        c_author = _name(pick(c, "profileName", "commenterName", "author", "user", "name")) or "Facebook user"
+                        c_text = str(pick(c, "text", "message", "body") or "").strip()
+                        c_url = str(pick(c, "commentUrl", "url") or bundle["url"]).strip()
+                        cid = str(pick(c, "id", "commentId", "legacyId") or stable_id(c_url, c_text))
+                        is_mine = _matches_any_handle(c_author, my_handles)
+                        p_hint = parent_author or str(pick(c, "parentAuthor", "replyToName") or "").strip()
+                        is_reply_to_me = bool(p_hint and _matches_any_handle(p_hint, my_handles))
+                        for ref_ld in bundle["leads"]:
+                            ref_author_norm = _norm_handle(ref_ld.get("author") or "")
+                            is_lead_followup = bool(
+                                ref_author_norm
+                                and _norm_handle(c_author) == ref_author_norm
+                                and f"fb_comment_{cid}" != str(ref_ld.get("external_id") or "")
+                                and c_text != str(ref_ld.get("content") or "").strip()
+                            )
+                            if c_text and not is_mine and (is_reply_to_me or is_lead_followup):
+                                inserted = save_reply_notification(
+                                    lead_id=ref_ld["id"],
+                                    platform="facebook",
+                                    thread_url=bundle["url"],
+                                    reply_external_id=f"reply_fb_{cid}_{ref_ld['id']}",
+                                    replier_author=c_author,
+                                    reply_text=c_text,
+                                    reply_url=c_url,
+                                )
+                                if inserted:
+                                    new_replies += 1
+                                    fresh_alert_leads.append({
+                                        "title": f"New FB Reply from {c_author}",
+                                        "content": c_text,
+                                        "source": ref_ld.get("source") or "Facebook",
+                                        "url": c_url,
+                                        "intent": ref_ld.get("intent") or "seeker",
+                                    })
+                        for sub_key in ("comments", "replies", "nestedComments", "childComments"):
+                            sub = c.get(sub_key)
+                            if isinstance(sub, list) and sub:
+                                _walk_fb_comments(sub, parent_author=c_author)
+
+                _walk_fb_comments(raw_comments, parent_author="")
+
+    if fresh_alert_leads:
+        has_alert_channel = bool(
+            settings.get("alert_webhook_url")
+            or (settings.get("telegram_bot_token") and settings.get("telegram_chat_id"))
+        )
+        if has_alert_channel:
+            threading.Thread(
+                target=send_hot_lead_alerts,
+                args=(settings, fresh_alert_leads[:5], "reply"),
+                daemon=True,
+            ).start()
+
+    cur_notifs = get_reply_notifications(limit=40)
+    return {
+        "success": True,
+        "checked_threads": checked_threads,
+        "new_replies": new_replies,
+        "errors": errors,
+        **cur_notifs,
     }
 
 

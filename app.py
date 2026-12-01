@@ -292,6 +292,12 @@ class LeadScoutHandler(http.server.BaseHTTPRequestHandler):
                 })
             return
 
+        if path == "/api/notifications":
+            unread_only = query.get("unread", ["0"])[0] in ("1", "true", "yes")
+            data = database.get_reply_notifications(unread_only=unread_only, limit=40)
+            self.send_json({"success": True, **data})
+            return
+
         if path.startswith("/api/"):
             self.send_json({"error": "Endpoint not found"}, 404)
             return
@@ -474,6 +480,29 @@ class LeadScoutHandler(http.server.BaseHTTPRequestHandler):
                 self.send_json({"success": True, "stats": database.get_stats()})
             else:
                 self.send_json({"error": "Missing id"}, 400)
+            return
+
+        if path == "/api/lead/watch":
+            lead_id = payload.get("id")
+            watching = bool(payload.get("watch", True))
+            if not lead_id:
+                self.send_json({"error": "Missing id"}, 400)
+                return
+            val = database.set_lead_watch_replies(lead_id, watching=watching)
+            self.send_json({"success": True, "watch_replies": val})
+            return
+
+        if path == "/api/notifications/read":
+            raw_ids = payload.get("ids") if isinstance(payload.get("ids"), list) else None
+            unread_cnt = database.mark_reply_notifications_read(raw_ids)
+            self.send_json({"success": True, "unread_count": unread_cnt})
+            return
+
+        if path == "/api/notifications/check":
+            cfg = load_config()
+            lead_id = payload.get("id")
+            res = scanners.check_watched_replies(cfg, lead_id=lead_id)
+            self.send_json(res)
             return
 
         if path == "/api/leads/bulk":

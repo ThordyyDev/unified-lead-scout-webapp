@@ -19,6 +19,7 @@ EXTRA_COLUMNS = {
     "updated_at": "TIMESTAMP",
     "followup_at": "TIMESTAMP",
     "comments_count": "INTEGER DEFAULT NULL",
+    "watch_replies": "INTEGER DEFAULT 0",
 }
 
 ALLOWED_WEB_DOMAINS = (
@@ -321,6 +322,20 @@ def init_db():
                 status TEXT DEFAULT 'new',
                 notes TEXT DEFAULT '',
                 found_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS reply_notifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                lead_id INTEGER NOT NULL,
+                platform TEXT DEFAULT '',
+                thread_url TEXT DEFAULT '',
+                reply_external_id TEXT UNIQUE NOT NULL,
+                replier_author TEXT DEFAULT '',
+                reply_text TEXT DEFAULT '',
+                reply_url TEXT DEFAULT '',
+                is_read INTEGER NOT NULL DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(leads)").fetchall()}
@@ -1468,5 +1483,112 @@ def get_api_usage_today(date_str=None):
         return {str(r["provider"]): int(r["calls"] or 0) for r in rows}
     except Exception:
         return {}
+    finally:
+        conn.close()
+
+
+def set_lead_watch_replies(lead_id, watching=True):
+    conn = get_db()
+    val = 1 if watching else 0
+    try:
+        with conn:
+            conn.execute(
+                "UPDATE leads SET watch_replies = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (val, lead_id),
+            )
+        return val
+    finally:
+        conn.close()
+
+
+def get_watched_leads(limit=25):
+    conn = get_db()
+    try:
+        rows = conn.execute(
+            """
+            SELECT * FROM leads
+            WHERE watch_replies = 1
+              AND status NOT IN ('closed', 'archived', 'ai_filtered')
+            ORDER BY COALESCE(updated_at, found_at) DESC
+            LIMIT ?
+            """,
+            (int(limit or 25),),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def save_reply_notification(lead_id, platform, thread_url, reply_external_id,
+                            replier_author, reply_text, reply_url=""):
+    if not lead_id or not reply_external_id:
+        return False
+    conn = get_db()
+    try:
+        with conn:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO reply_notifications
+                (lead_id, platform, thread_url, reply_external_id, replier_author, reply_text, reply_url, is_read)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+                """,
+                (
+                    int(lead_id),
+                    str(platform or ""),
+                    str(thread_url or ""),
+                    str(reply_external_id),
+                    str(replier_author or "Someone"),
+                    str(reply_text or "")[:600],
+                    str(reply_url or thread_url or ""),
+                ),
+            )
+            return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def get_reply_notifications(unread_only=False, limit=40):
+    conn = get_db()
+    try:
+        where = "WHERE n.is_read = 0" if unread_only else ""
+        rows = conn.execute(
+            f"""
+            SELECT n.*, l.title AS lead_title, l.source AS lead_source, l.status AS lead_status
+            FROM reply_notifications n
+            LEFT JOIN leads l ON l.id = n.lead_id
+            {where}
+            ORDER BY n.is_read ASC, n.created_at DESC, n.id DESC
+            LIMIT ?
+            """,
+            (int(limit or 40),),
+        ).fetchall()
+        unread_cnt = conn.execute("SELECT COUNT(*) FROM reply_notifications WHERE is_read = 0").fetchone()[0]
+        watched_cnt = conn.execute(
+            "SELECT COUNT(*) FROM leads WHERE watch_replies = 1 AND status NOT IN ('closed', 'archived', 'ai_filtered')"
+        ).fetchone()[0]
+        return {
+            "notifications": [dict(r) for r in rows],
+            "unread_count": int(unread_cnt or 0),
+            "watched_count": int(watched_cnt or 0),
+        }
+    except Exception:
+        return {"notifications": [], "unread_count": 0, "watched_count": 0}
+    finally:
+        conn.close()
+
+
+def mark_reply_notifications_read(notif_ids=None):
+    conn = get_db()
+    try:
+        with conn:
+            if isinstance(notif_ids, (list, tuple, set)) and notif_ids:
+                clean = [int(x) for x in notif_ids if str(x).isdigit()]
+                if clean:
+                    placeholders = ",".join("?" for _ in clean)
+                    conn.execute(f"UPDATE reply_notifications SET is_read = 1 WHERE id IN ({placeholders})", clean)
+            else:
+                conn.execute("UPDATE reply_notifications SET is_read = 1 WHERE is_read = 0")
+        unread_cnt = conn.execute("SELECT COUNT(*) FROM reply_notifications WHERE is_read = 0").fetchone()[0]
+        return int(unread_cnt or 0)
     finally:
         conn.close()
